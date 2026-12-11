@@ -15,6 +15,9 @@
  *   Fix: POST /session/reset (Bearer only) releases the stuck slot.
  */
 
+// the provider prefix magpie puts in front of a model id ("freepi/savant-1.4")
+const MODEL_PREFIX = 'freepi/';
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -141,6 +144,15 @@ export default {
       // gpt-6-luna, deepseek-v4-pro, gpt-oss-120b-speed, solar-pro-4, defense models, ...).
       // Unknown ids land on deepseek-v4-flash server-side. Keep requested id for response display.
       const requestedModel = body.model || 'deepseek-v4-flash';
+      // a client that names the model "<provider>/<model>" (magpie does:
+      // freepi/savant-1.4) would reach the upstream as an unknown id, and the
+      // upstream answers unknown ids with its pool default instead of an
+      // error — so the request silently becomes particle-ai/particle-1.
+      // Strip the prefix for the upstream call; requestedModel keeps the
+      // caller's name for the response display.
+      if (typeof requestedModel === 'string' && requestedModel.startsWith(MODEL_PREFIX)) {
+        body.model = requestedModel.slice(MODEL_PREFIX.length);
+      }
 
       // token pool: walk the accounts in order — each one serves an ad
       // impression before its chat, answers the session gate in place, and
@@ -188,7 +200,7 @@ function freepiHeaders(token) {
     // one session per worker lifetime, like one CLI session; the ads gate
     // tracks impressions per session, so ads and chat must share this id
     'x-session-id': sessionId(),
-    'x-client-version': '0.6.19',
+    'x-client-version': '0.6.35',
     // 0.6.19: one uuid per turn on the provider request; without it the
     // upstream answers with a fake "out of date" completion instead of 426
     'x-turn-id': turnId(),
