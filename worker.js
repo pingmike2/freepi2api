@@ -19,6 +19,12 @@
 // the provider prefix magpie puts in front of a model id ("freepi/savant-1.4")
 const MODEL_PREFIX = 'freepi/';
 
+// What the official CLI configures: CONTEXT_WINDOW 420000, MAX_OUTPUT_TOKENS
+// 32768. Measured against the relay (2026-12-12): it does not clamp at 200K
+// (savant-1.4 accepted 993657 prompt tokens), so these are honest numbers.
+const CONTEXT_WINDOW = 420_000;
+const MAX_OUTPUT_TOKENS = 32_768;
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -90,11 +96,17 @@ export default {
           if (Array.isArray(d.models)) {
             list = d.models
               .filter((m) => !m.unavailable)
-              .map((m) => ({ id: m.id, object: 'model', owned_by: m.section === 'defense' ? 'freepi-defense' : 'freepi' }));
+              .map((m) => ({
+                id: m.id,
+                object: 'model',
+                owned_by: m.section === 'defense' ? 'freepi-defense' : 'freepi',
+                context_length: CONTEXT_WINDOW,
+                max_output_tokens: MAX_OUTPUT_TOKENS,
+              }));
           }
         }
       } catch {}
-      if (!list) list = [{ id: 'particle', object: 'model', owned_by: 'freepi' }];
+      if (!list) list = [{ id: 'particle', object: 'model', owned_by: 'freepi', context_length: CONTEXT_WINDOW, max_output_tokens: MAX_OUTPUT_TOKENS }];
       return Response.json({ object: 'list', data: list }, { headers: cors });
     }
 
@@ -202,7 +214,7 @@ function freepiHeaders(token) {
     // one session per worker lifetime, like one CLI session; the ads gate
     // tracks impressions per session, so ads and chat must share this id
     'x-session-id': sessionId(),
-    'x-client-version': '0.6.35',
+    'x-client-version': clientVersion(),
     // 0.6.19: one uuid per turn on the provider request; without it the
     // upstream answers with a fake "out of date" completion instead of 426
     'x-turn-id': turnId(),
@@ -261,6 +273,48 @@ function chatFetch(token, body) {
   });
 }
 
+// The upstream forces updates with 426 and advertises the window in
+// /client-version, so a hardcoded version silently expires (the plugin hit
+// exactly that). Pin a known-good floor, then adopt min/latest when they are
+// ahead of it; 426 clears the cache and re-reads once.
+const VERSION_FLOOR = '0.6.35';
+let CLIENT_VERSION = VERSION_FLOOR
+let versionGate = null
+let versionFetchedAt = 0
+const VERSION_TTL = 12 * 60 * 60 * 1000
+
+function clientVersion() {
+  return CLIENT_VERSION
+}
+
+function compareVersions(a, b) {
+  const pa = String(a).split('.').map(Number)
+  const pb = String(b).split('.').map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d) return d > 0 ? 1 : -1
+  }
+  return 0
+}
+
+async function readVersionGate(force = false) {
+  if (!force && versionGate && Date.now() - versionFetchedAt < VERSION_TTL) return versionGate
+  try {
+    const res = await fetch('https://api.freepi.ai/client-version', {
+      headers: { 'user-agent': 'freepi-cli-watch/1.0' },
+    })
+    if (!res.ok) return versionGate
+    const data = await res.json()
+    versionGate = data
+    versionFetchedAt = Date.now()
+    // the CLI always runs the latest build; min is only a lower bound
+    for (const candidate of [data.min, data.latest]) {
+      if (candidate && compareVersions(candidate, CLIENT_VERSION) > 0) CLIENT_VERSION = candidate
+    }
+  } catch {}
+  return versionGate
+}
+
 // per-isolate session id, generated lazily inside handler scope (global-scope crypto.randomUUID is disallowed).
 // Workers are single-threaded per isolate, so the lazily-minted id is safe
 // to share across concurrent callers; the ads gate keys on it.
@@ -311,12 +365,19 @@ async function warmAds(token) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function sendWithGates(token, body) {
+  await readVersionGate();
   TURN_ID = crypto.randomUUID();
   await warmAds(token);
   // the upstream records impressions asynchronously: a chat fired the same
   // instant still reads the session as ad-less, so give the record a beat
   await sleep(400);
   let res = await chatFetch(token, body);
+  // forced update: the version we sent is below the upstream minimum
+  if (res.status === 426) {
+    await readVersionGate(true);
+    TURN_ID = crypto.randomUUID();
+    res = await chatFetch(token, body);
+  }
   if (res.status === 403) {
     const probe = await res.text();
     if (probe.includes('ads_required')) {
@@ -337,6 +398,11 @@ async function sendWithGates(token, body) {
       TURN_ID = crypto.randomUUID();
       await warmAds(token);
       await sleep(800);
+      res = await chatFetch(token, body);
+    } else if (probe.includes('out of date')) {
+      // same gate, version flavour: re-read the window before retrying
+      await readVersionGate(true);
+      TURN_ID = crypto.randomUUID();
       res = await chatFetch(token, body);
     }
   }
