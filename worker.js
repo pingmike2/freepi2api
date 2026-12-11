@@ -4,7 +4,8 @@
  * Upstream contract (reverse-engineered from free-pi-cli 0.6.15, verified 2026-11-09):
  * - POST https://api.freepi.ai/v1/chat/completions  (OpenAI chat format, SSE supported)
  * - Headers: Authorization: Bearer <JWT>, x-session-id: <uuid>, x-client-version: <ver>
- * - Only model: deepseek/deepseek-v4-flash (any model param lands here server-side)
+ * - The catalog's model ids are forwarded as they are; an id the upstream
+ *   no longer knows is answered with its pool default (particle-ai/particle-1)
  * - Concurrency 1 per account; daily 15000 credits (~$1.125), resets 00:00 UTC
  * - GET /me → remaining_credits_today / refill_at
  * - JWT valid 90 days
@@ -93,7 +94,7 @@ export default {
           }
         }
       } catch {}
-      if (!list) list = [{ id: 'deepseek-v4-flash', object: 'model', owned_by: 'freepi' }];
+      if (!list) list = [{ id: 'particle', object: 'model', owned_by: 'freepi' }];
       return Response.json({ object: 'list', data: list }, { headers: cors });
     }
 
@@ -142,8 +143,9 @@ export default {
       }
       // forward requested model id (catalog: particle, deepseek-v4.1-flash, glm-5.3-flash,
       // gpt-6-luna, deepseek-v4-pro, gpt-oss-120b-speed, solar-pro-4, defense models, ...).
-      // Unknown ids land on deepseek-v4-flash server-side. Keep requested id for response display.
-      const requestedModel = body.model || 'deepseek-v4-flash';
+      // An id the upstream does not know is answered with its pool default
+      // (particle-ai/particle-1). Keep requested id for response display.
+      const requestedModel = body.model || 'particle';
       // a client that names the model "<provider>/<model>" (magpie does:
       // freepi/savant-1.4) would reach the upstream as an unknown id, and the
       // upstream answers unknown ids with its pool default instead of an
@@ -178,7 +180,7 @@ export default {
       let data;
       try { data = JSON.parse(text); } catch { data = { raw: text.slice(0, 2000) }; }
       // keep caller's requested model name in the response for client display
-      if (data && data.model && data.model !== 'deepseek-v4-flash') {
+      if (data && data.model && data.model !== 'particle') {
         // upstream already echoes the real served model id (e.g. deepseek-v4-pro); leave it
       } else if (data && data.model) {
         data.model = requestedModel;
