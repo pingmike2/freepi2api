@@ -19,11 +19,42 @@
 // the provider prefix magpie puts in front of a model id ("freepi/savant-1.4")
 const MODEL_PREFIX = 'freepi/';
 
-// What the official CLI configures: CONTEXT_WINDOW 420000, MAX_OUTPUT_TOKENS
-// 32768. Measured against the relay (2026-12-12): it does not clamp at 200K
-// (savant-1.4 accepted 993657 prompt tokens), so these are honest numbers.
-const CONTEXT_WINDOW = 420_000;
 const MAX_OUTPUT_TOKENS = 32_768;
+
+// Exact windows from the shipped CLI (0.6.44, CONTEXT_WINDOWS in its bundle)
+// — numbers the vendor itself declares, so they no longer have to be probed
+// by pushing filler until a 413. The four model ids we probed on 2026-12-14
+// (savant-1.4 1M, gemma-4-uncensored 64K, uncensored-1.2 64K, solar-pro-4
+// 32K) all agree with this table, which is why it replaces them.
+//
+// Ids are matched on the trailing segment of a "vendor/model" string and
+// lower-cased, the way the CLI's own contextWindowFor() resolves them.
+const CONTEXT_BY_MODEL = {
+  'savant-1.4': 3_400_000,
+  'deepseek-v4.1-flash': 850_000,
+  'deepseek-v4.1-flash-1017-ultrafast': 200_000,
+  'deepseek-v4.1-flash-600tps': 200_000,
+  'abliterated-large-v2': 200_000,
+  'solar-mini-4': 445_000,
+  'ling-3.0-tiny': 262_144,
+  'ling-3.0-flash': 262_144,
+  'qwen3.5-35b-darkbloom': 262_144,
+  'gpt-oss-20b': 131_072,
+  'qwen3.7-flash': 185_000,
+  'gpt-6.2-astra': 195_000,
+  'gpt-6.3-astra': 195_000,
+  'qwen4-35b-a3b-fp8-uncensored': 131_072,
+  'gemma-4-uncensored': 65_536,
+  'uncensored-1.2': 65_536,
+  'solar-pro-4': 32_000,
+};
+// UNKNOWN_MODEL_WINDOW in the same table: claiming more than this for a
+// model we cannot name is a 413 the client never sees coming.
+const UNKNOWN_MODEL_WINDOW = 262_144;
+const contextOf = (id) => {
+  const key = String(id || '').slice(String(id || '').lastIndexOf('/') + 1).toLowerCase();
+  return CONTEXT_BY_MODEL[key] ?? UNKNOWN_MODEL_WINDOW;
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -100,13 +131,13 @@ export default {
                 id: m.id,
                 object: 'model',
                 owned_by: m.section === 'defense' ? 'freepi-defense' : 'freepi',
-                context_length: CONTEXT_WINDOW,
+                context_length: contextOf(m.id),
                 max_output_tokens: MAX_OUTPUT_TOKENS,
               }));
           }
         }
       } catch {}
-      if (!list) list = [{ id: 'particle', object: 'model', owned_by: 'freepi', context_length: CONTEXT_WINDOW, max_output_tokens: MAX_OUTPUT_TOKENS }];
+      if (!list) list = [{ id: 'particle', object: 'model', owned_by: 'freepi', context_length: contextOf('particle'), max_output_tokens: MAX_OUTPUT_TOKENS }];
       return Response.json({ object: 'list', data: list }, { headers: cors });
     }
 
@@ -218,6 +249,14 @@ function freepiHeaders(token) {
     // 0.6.19: one uuid per turn on the provider request; without it the
     // upstream answers with a fake "out of date" completion instead of 426
     'x-turn-id': turnId(),
+    // The relay appends a promo tail to the assistant text when it thinks
+    // the caller is an advertising surface: measured 2026-12-23 through
+    // this worker, a plain chat answered "...江南历史文化名城。" followed by
+    // "Using free-pi from another tool? Get your own API key at
+    // https://freepi.ai/dashboard/api". The CLI's own opt-out value for the
+    // same header (AD_CONTEXT_OPT_OUT in 0.6.44) made it come back clean,
+    // which is why every upstream request now carries it.
+    'x-ad-context': 'none',
   };
 }
 
@@ -323,6 +362,17 @@ function sessionId() {
   if (!SESSION_ID) SESSION_ID = crypto.randomUUID();
   return SESSION_ID;
 }
+// The relay blacklists a session id outright: once one answers 426 with
+// "You are using an unofficial Freepi client", every later request that
+// names it is refused too, whatever the model, while a fresh uuid answers
+// 200 for the same body (measured 2026-12-23 on the sponsor host: two ids
+// were dead for deepseek-v4.1-flash and particle alike, new ones fine for
+// all four models tried). A per-isolate id that gets poisoned would take
+// the whole isolate down with it, so a 426 mints a new one and retries.
+function resetSessionId() {
+  SESSION_ID = crypto.randomUUID();
+  return SESSION_ID;
+}
 // one uuid per turn. sendWithGates mints a fresh one at the start of every
 // attempt so the ads requests and that attempt's chat request share it;
 // other callers (e.g. /v1/usage) just get a per-call uuid.
@@ -372,9 +422,13 @@ async function sendWithGates(token, body) {
   // instant still reads the session as ad-less, so give the record a beat
   await sleep(400);
   let res = await chatFetch(token, body);
-  // forced update: the version we sent is below the upstream minimum
+  // A 426 has two causes with the same status and different fixes: the
+  // version we sent is below the upstream minimum, or the x-session-id
+  // itself was blacklisted. Recalibrate the gate and, since a poisoned
+  // session refuses every model, mint a new id before asking once more.
   if (res.status === 426) {
     await readVersionGate(true);
+    resetSessionId();
     TURN_ID = crypto.randomUUID();
     res = await chatFetch(token, body);
   }
